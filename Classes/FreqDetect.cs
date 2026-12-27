@@ -1,5 +1,4 @@
 using NAudio.CoreAudioApi;
-using NAudio.Dsp;
 using NAudio.Wave;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -29,6 +28,9 @@ public sealed class AudioAnalysisPayload
 
     [JsonPropertyName("bpm")]
     public float bpm { get; set; }
+
+    [JsonPropertyName("kick")]
+    public float kick { get; set; }
 }
 
 public sealed class FrequencyBand
@@ -55,24 +57,18 @@ public sealed class StrongestFrequency
 
 public class FrequencyDetector
 {
-    public WasapiLoopbackCapture? _capture;
-    private readonly int _bufferSize = 2048;
-    private readonly int _hopSize = 1024; // 50% overlap: ~21.3ms update interval, pure 23.4Hz bass resolution
-    private readonly Complex[] _fftBuffer;
+    public WasapiCapture? _capture;
+    private readonly int _bufferSize = SpectrumAnalyzer.WindowSize;
+    private readonly int _hopSize = SpectrumAnalyzer.HopSize;
     private readonly float[] _audioBuffer;
-    private readonly float[] _hammingWindow;
     private int _audioBufferPosition = 0;
     private AudioDeviceNotifier? _deviceNotifier;
     private MMDevice? _currentDevice;
 
-    // Thresholds & Frequency ranges (Hz)
-    private const int BassMaxFreq = 220;
-    private const int TrebleMinFreq = 4000;
-
     private int _analysisCounter = 0;
     private float _maxBassLevel = 0f;
     private float _maxTrebleLevel = 0f;
-    private readonly BPMDetect _beatDetector;
+    private readonly SpectrumAnalyzer _analyzer = new();
     private float _lastBPM = 0f;
     private DateTime _lastBPMUpdate = DateTime.MinValue;
     public volatile bool _isRunning = false;
@@ -109,17 +105,7 @@ public class FrequencyDetector
 
     public FrequencyDetector()
     {
-        _fftBuffer = new Complex[_bufferSize];
         _audioBuffer = new float[_bufferSize];
-        _hammingWindow = new float[_bufferSize];
-        _beatDetector = new BPMDetect();
-
-        // Precompute Hamming window coefficients once (eliminates 2048 Math.Cos calls per frame)
-        for (int i = 0; i < _bufferSize; i++)
-        {
-            _hammingWindow[i] = (float)(0.54 - 0.46 * Math.Cos(2.0 * Math.PI * i / (_bufferSize - 1)));
-        }
-
         _payloadArray = new[] { _payload };
     }
 
@@ -222,7 +208,7 @@ public class FrequencyDetector
         lock (_audioLock)
         {
             _audioBufferPosition = 0;
-            _beatDetector.Reset();
+            _analyzer.Reset();
         }
     }
 
@@ -310,7 +296,7 @@ public class FrequencyDetector
 
     private bool TryStartCaptureOnDevice(MMDevice device)
     {
-        WasapiLoopbackCapture? cap = null;
+        WasapiCapture? cap = null;
         try
         {
             if (device.State != DeviceState.Active)
@@ -319,7 +305,7 @@ public class FrequencyDetector
                 return false;
             }
 
-            cap = new WasapiLoopbackCapture(device);
+            cap = new LowLatencyLoopbackCapture(device);
             cap.DataAvailable += OnDataAvailable!;
             cap.RecordingStopped += OnRecordingStopped!;
             cap.StartRecording();
@@ -635,82 +621,17 @@ public class FrequencyDetector
         {
             _analysisCounter++;
 
-            float energySum = 0f;
-            for (int i = 0; i < _bufferSize; i++)
-            {
-                float s = _audioBuffer[i];
-                energySum += s * s;
-                _fftBuffer[i].X = s * _hammingWindow[i];
-                _fftBuffer[i].Y = 0f;
-            }
-            float energy = (float)Math.Sqrt(energySum / _bufferSize);
-            if (!float.IsFinite(energy)) energy = 0f;
-
-            // Perform FFT first so both spectral-flux BPM estimation and band analysis share the transformed buffer
-            int fftLength = (int)Math.Log(_bufferSize, 2.0);
-            FastFourierTransform.FFT(true, fftLength, _fftBuffer);
-
-            int safeRate = sampleRate > 0 ? sampleRate : 48000;
-
-            // Spectral-flux autocorrelation BPM detection
-            _beatDetector.ProcessFrame(_fftBuffer, safeRate, _bufferSize, _hopSize, energy);
+            SpectrumFrame frame = _analyzer.Analyze(_audioBuffer, sampleRate);
+            float bassAverage = frame.BassAverage;
+            float trebleAverage = frame.TrebleAverage;
 
             // Update BPM every 0.5 seconds
             var now = DateTime.UtcNow;
             if ((now - _lastBPMUpdate).TotalSeconds >= 0.5)
             {
-                _lastBPM = _beatDetector.GetCurrentBPM();
+                _lastBPM = _analyzer.CurrentBpm;
                 _lastBPMUpdate = now;
             }
-
-            float binWidth = (float)safeRate / _bufferSize;
-
-            int minBassBin = Math.Max(1, (int)(20 / binWidth));
-            int maxBassBin = Math.Min(_bufferSize / 2 - 1, (int)(BassMaxFreq / binWidth));
-
-            int minTrebleBin = Math.Max(1, (int)(TrebleMinFreq / binWidth));
-            int maxTrebleBin = Math.Min(_bufferSize / 2 - 1, (int)(20000 / binWidth));
-
-            float bassSqSum = 0f;
-            float trebleSum = 0f;
-            int bassCount = 0;
-            int trebleCount = 0;
-            float maxBassFreq = 0f;
-            float maxTrebleFreq = 0f;
-            float maxBassMag = 0f;
-            float maxTrebleMag = 0f;
-
-            // NAudio.Dsp.FastFourierTransform.FFT(true, ...) already normalizes bins by 1/_bufferSize
-            for (int i = minBassBin; i <= maxBassBin; i++)
-            {
-                float magSq = _fftBuffer[i].X * _fftBuffer[i].X + _fftBuffer[i].Y * _fftBuffer[i].Y;
-                float mag = (float)Math.Sqrt(magSq);
-                if (!float.IsFinite(mag)) continue;
-                bassSqSum += mag * mag;
-                bassCount++;
-                if (mag > maxBassMag)
-                {
-                    maxBassMag = mag;
-                    maxBassFreq = i * binWidth;
-                }
-            }
-
-            for (int i = minTrebleBin; i <= maxTrebleBin; i++)
-            {
-                float magSq = _fftBuffer[i].X * _fftBuffer[i].X + _fftBuffer[i].Y * _fftBuffer[i].Y;
-                float mag = (float)Math.Sqrt(magSq);
-                if (!float.IsFinite(mag)) continue;
-                trebleSum += mag;
-                trebleCount++;
-                if (mag > maxTrebleMag)
-                {
-                    maxTrebleMag = mag;
-                    maxTrebleFreq = i * binWidth;
-                }
-            }
-
-            float bassAverage = bassCount > 0 ? (float)Math.Sqrt(bassSqSum / bassCount) : 0f;
-            float trebleAverage = trebleCount > 0 ? trebleSum / trebleCount : 0f;
 
             if (bassAverage > _maxBassLevel) _maxBassLevel = bassAverage;
             if (trebleAverage > _maxTrebleLevel) _maxTrebleLevel = trebleAverage;
@@ -724,14 +645,15 @@ public class FrequencyDetector
             _payload.version = 2;
             _payload.utime = DateTime.UtcNow.Ticks;
             _payload.analysis = _analysisCounter;
-            _payload.energy = energy;
+            _payload.energy = frame.Energy;
+            _payload.kick = frame.Kick;
 
-            _payload.bass.average = float.IsFinite(bassAverage) ? bassAverage : 0f;
+            _payload.bass.average = bassAverage;
             _payload.bass.max = float.IsFinite(_maxBassLevel) ? _maxBassLevel : 0f;
-            if (maxBassMag > 0f && float.IsFinite(maxBassFreq) && float.IsFinite(maxBassMag))
+            if (frame.BassMagnitude > 0f)
             {
-                _strongestBass.frequency = maxBassFreq;
-                _strongestBass.magnitude = maxBassMag;
+                _strongestBass.frequency = frame.BassFrequency;
+                _strongestBass.magnitude = frame.BassMagnitude;
                 _payload.bass.strongest = _strongestBass;
             }
             else
@@ -739,12 +661,12 @@ public class FrequencyDetector
                 _payload.bass.strongest = null;
             }
 
-            _payload.treble.average = float.IsFinite(trebleAverage) ? trebleAverage : 0f;
+            _payload.treble.average = trebleAverage;
             _payload.treble.max = float.IsFinite(_maxTrebleLevel) ? _maxTrebleLevel : 0f;
-            if (maxTrebleMag > 0f && float.IsFinite(maxTrebleFreq) && float.IsFinite(maxTrebleMag))
+            if (frame.TrebleMagnitude > 0f)
             {
-                _strongestTreble.frequency = maxTrebleFreq;
-                _strongestTreble.magnitude = maxTrebleMag;
+                _strongestTreble.frequency = frame.TrebleFrequency;
+                _strongestTreble.magnitude = frame.TrebleMagnitude;
                 _payload.treble.strongest = _strongestTreble;
             }
             else

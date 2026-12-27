@@ -30,6 +30,7 @@ namespace reactivo.Classes
         private readonly object _listenerLock = new();
         private readonly List<ClientConnection> connectedClients = new();
         private readonly CancellationTokenSource cancellationTokenSource = new();
+        private readonly TimelineService timelineService = new();
         private HttpListener? httpListener;
 
         public WebScket()
@@ -145,6 +146,15 @@ namespace reactivo.Classes
             try
             {
                 var webSocketContext = await context.AcceptWebSocketAsync(null);
+
+                // Request/response channel: never added to connectedClients, so it gets no live broadcast
+                if (context.Request.Url?.AbsolutePath == "/timeline")
+                {
+                    using WebSocket timelineSocket = webSocketContext.WebSocket;
+                    await timelineService.RunSessionAsync(timelineSocket, ct);
+                    return;
+                }
+
                 conn = new ClientConnection(webSocketContext.WebSocket);
 
                 lock (_clientsLock)

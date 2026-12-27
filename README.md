@@ -47,6 +47,10 @@ Reactivo is a real-time audio visualization tool that captures system audio, per
   - [`FreqDetect.cs`](Classes/FreqDetect.cs): Handles audio capture (NAudio) and FFT analysis.
   - [`WebScket.cs`](Classes/WebScket.cs): Manages the WebSocket server and client connections.
   - [`BPMDetect.cs`](Classes/BPMDetect.cs): Logic for beat detection and BPM calculation.
+  - [`SpectrumAnalyzer.cs`](Classes/SpectrumAnalyzer.cs): FFT band analysis shared by live capture and track timelines.
+  - [`TimelineService.cs`](Classes/TimelineService.cs): `/timeline` WebSocket endpoint that analyses short stretches of a track just ahead of playback.
+  - [`TimelineTrack.cs`](Classes/TimelineTrack.cs): Analyses the requested stretches and builds their messages.
+  - [`TrackAudio.cs`](Classes/TrackAudio.cs), [`HttpRangeStream.cs`](Classes/HttpRangeStream.cs): Decode from any position, downloading only the needed parts.
 - **`web-test/`**: Contains the frontend client.
   - [`index.html`](web-test/index.html): Main visualization interface using HTML5 and JavaScript.
 - **`Program.cs`**: Entry point of the console application.
